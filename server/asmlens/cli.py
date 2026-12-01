@@ -352,10 +352,10 @@ def _desktop_qt_window(
     """Native desktop window via Qt WebEngine (not a browser tab)."""
     _setup_qt_webengine_env()
     try:
-        from PySide6.QtCore import QUrl
-        from PySide6.QtWebEngineCore import QWebEngineSettings
+        from PySide6.QtCore import QUrl, QByteArray, QBuffer, QIODevice
+        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
         from PySide6.QtWebEngineWidgets import QWebEngineView
-        from PySide6.QtWidgets import QApplication, QMainWindow
+        from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog
     except Exception as exc:  # noqa: BLE001
         _desktop_log(f"[desktop] PySide6 WebEngine unavailable: {exc}")
         raise
@@ -422,7 +422,32 @@ def _desktop_qt_window(
     if not app.windowIcon().isNull():
         win.setWindowIcon(app.windowIcon())
 
+    # --- 自定义 QWebEnginePage：override chooseFiles（原生文件对话框） ---
+    class _DesktopPage(QWebEnginePage):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+
+        def chooseFiles(self, mode, old_files, accepted_mime_types):
+            """QtWebEngine 默认不弹 <input type="file"> 的系统对话框，
+            需要 override 此方法返回用户选的文件列表。"""
+            _desktop_log(f"[desktop] chooseFiles mode={mode} accept={accepted_mime_types}")
+            try:
+                if accepted_mime_types and "application/zip" in accepted_mime_types:
+                    filter_str = "交付包 (*.zip);;所有文件 (*.*)"
+                else:
+                    filter_str = "所有文件 (*.*)"
+                path, _sel = QFileDialog.getOpenFileName(
+                    win, "选择文件", str(Path.home()), filter_str
+                )
+                if path:
+                    _desktop_log(f"[desktop] chooseFiles → {path}")
+                    return [path]
+            except Exception as exc:  # noqa: BLE001
+                _desktop_log(f"[desktop] chooseFiles failed: {exc}")
+            return []
+
     view = QWebEngineView()
+    view.setPage(_DesktopPage(view))
 
     def _on_download(item) -> None:
         """

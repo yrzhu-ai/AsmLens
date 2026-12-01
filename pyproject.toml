@@ -1,10 +1,10 @@
-﻿[build-system]
+[build-system]
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "asmlens"
-version = "1.0.2"
+version = "1.1.21"
 description = "IGV-like viewer for assembly problem regions from coverage/CRAQ/QV coordinates (no BAM required)"
 readme = "README.md"
 requires-python = ">=3.9"

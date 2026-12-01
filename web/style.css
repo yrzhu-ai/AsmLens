@@ -1416,24 +1416,59 @@ body.ovp-only #overviewPageHost { height: calc(100vh - 92px); }
 /* ---- overview resizer (drag up/down) ---- */
 .ov-resizer {
   flex: 0 0 auto;
-  height: 8px;
-  margin: -2px 0 3px;
+  width: 100%;
+  height: 10px;
+  margin: 0 0 3px;
   cursor: ns-resize;
   position: relative;
-  border-radius: 4px;
-  background: transparent;
+  border-radius: 3px;
+  background: #e9eef3;
+  border-top: 1px solid #dbe3ea;
+  border-bottom: 1px solid #dbe3ea;
 }
 .ov-resizer::before {
   content: "";
   position: absolute;
   left: 50%;
-  top: 3px;
-  width: 52px;
+  top: 4px;
+  width: 48px;
   height: 2px;
   border-radius: 2px;
-  background: #c3cfda;
+  background: #b7c5d2;
   transform: translateX(-50%);
 }
-.ov-resizer:hover::before { background: #8fa6b8; }
+.ov-resizer:hover { background: #dfe8f0; }
+.ov-resizer:hover::before { background: #7f95a8; }
 body.ov-resizing { cursor: ns-resize; user-select: none; }
-body.ov-resizing iframe { pointer-events: none; }
+body.ov-resizing * { cursor: ns-resize !important; }
+
+/* selection bar removed per request */
+#selectionBar { display: none !important; }
+
+/* top toolbar removed per request */
+.toolbar { display: none !important; }
+
+/* bottom splitter under the reference pane */
+.pane-splitter-bottom { height: 8px; cursor: ns-resize; }
+.pane-splitter-bottom::before { background: #b7c5d2; }
+
+/* real mapped interval overlay */
+.genome-panes { position: relative; }
+.realmapped-box {
+  position: absolute;
+  border: 2px dashed #c07f43;
+  background: rgba(192, 127, 67, 0.10);
+  pointer-events: none;
+  box-sizing: border-box;
+  border-radius: 2px;
+}
+
+/* plugin toolbar buttons */
+.plugin-bar { display: inline-flex; gap: 0.4rem; align-items: center; }
+.plugin-bar:empty { display: none; }
+/* region bookmarks plugin */
+.bk-head { display: flex; gap: .5rem; align-items: center; margin-bottom: .5rem; }
+.bk-head button { font-size: 12px; padding: 3px 10px; }
+.bk-list { font-size: 12px; }
+.bk-item { display: flex; justify-content: space-between; gap: .5rem; padding: 3px 0; border-bottom: 1px dashed #e3e9ee; }
+.bk-item a { color: #3f6f9e; text-decoration: none; }
