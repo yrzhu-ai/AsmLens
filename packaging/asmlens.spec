@@ -43,6 +43,7 @@ hiddenimports = [
     "asmlens.api",
     "asmlens.cli",
     "asmlens.project",
+    "asmlens.workspace",
 ]
 
 for pkg in ("PySide6", "PySide6_WebEngine", "shiboken6"):

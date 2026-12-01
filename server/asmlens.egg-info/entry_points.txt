@@ -1,0 +1,2 @@
+[console_scripts]
+asmlens = asmlens.cli:main

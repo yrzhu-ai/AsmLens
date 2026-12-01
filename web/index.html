@@ -13,6 +13,8 @@
       <button type="button" class="menu-btn" data-menu="file">文件</button>
       <div class="menu-panel" id="menu-file">
         <button type="button" data-action="open-bundle">打开交付包…</button>
+        <button type="button" data-action="manage-projects">项目管理…</button>
+        <button type="button" data-action="clear-cache">清理缓存…</button>
         <button type="button" data-action="export-image">导出图片…</button>
         <hr />
         <button type="button" data-action="reload">重新加载工程</button>
@@ -26,6 +28,8 @@
         <button type="button" data-action="fit-chr">整条染色体</button>
         <hr />
         <button type="button" data-action="toggle-sidebar">显示/隐藏侧栏</button>
+        <button type="button" data-action="theme">配色方案…</button>
+        <button type="button" data-action="overview-page">全基因组共线页</button>
       </div>
     </div>
     <div class="menu">
@@ -84,35 +88,39 @@
 
   <div class="main" id="mainPane">
     <aside class="sidebar" id="sidebar">
+      <div class="qc-panel" id="qcPanel" hidden>
+        <header class="qc-head">
+          <h3>质量概览 <span class="qc-sub" id="qcSub"></span></h3>
+          <button type="button" id="qcToggle" class="linkish">收起</button>
+        </header>
+        <div class="qc-body" id="qcBody"></div>
+      </div>
       <div class="side-panel-one" id="sidePanelOne">
         <header class="dock-panel-head">
-          <h3 id="sidePanelTitle">问题列表</h3>
+          <h3 id="sidePanelTitle">功能区与筛选</h3>
           <span class="panel-count" id="countAll">0</span>
         </header>
         <div class="side-features" id="sideFeatures">
-          <div class="side-features-label">功能区</div>
           <label class="feat-check"><input type="checkbox" data-feature="coverage" /> 覆盖问题</label>
           <label class="feat-check"><input type="checkbox" data-feature="craq" /> CRAQ 错误</label>
           <label class="feat-check"><input type="checkbox" data-feature="refmap" /> 映射问题</label>
           <label class="feat-check"><input type="checkbox" data-feature="synteny" /> 共线性 / 变异</label>
         </div>
-        <div class="list-filters">
+        <div class="type-filters" id="typeFilters"></div>
+        <div class="filter-grid">
           <label>来源
             <select id="problemGenomeFilter">
-              <option value="all">全部</option>
+              <option value="view" selected>跟随主视图</option>
               <option value="query">组装</option>
               <option value="ref">参考</option>
             </select>
           </label>
           <label>染色体
             <select id="problemChromFilter">
-              <option value="all">全部染色体</option>
+              <option value="all">全部</option>
             </select>
           </label>
-        </div>
-        <div class="lowcov-filters" id="lowcovFilters">
-          <div class="side-features-label">覆盖筛选（大基因组请先用默认）</div>
-          <label>级别
+          <label>覆盖级别
             <select id="lowcovLevel">
               <option value="zero" selected>仅零覆盖（默认）</option>
               <option value="low">零覆盖 + 偏低</option>
@@ -123,6 +131,7 @@
             <input id="lowcovMinLen" type="number" min="0" step="100" value="1000" />
           </label>
         </div>
+        <div class="filter-hint">筛选对所有功能区生效（级别仅作用于覆盖类问题）</div>
         <div class="problem-list" id="listAll"></div>
       </div>
       <div id="detailPanel" class="detail-panel" hidden>
@@ -142,10 +151,22 @@
     </aside>
     <div class="splitter" id="sidebarSplitter" title="拖动调整侧栏宽度" role="separator" aria-orientation="vertical"></div>
     <section class="viewer" id="viewer">
+      <div id="welcomePage" class="welcome-page" hidden>
+        <div class="welcome-box">
+          <h1>AsmLens</h1>
+          <p class="welcome-sub">看组装质量、覆盖与共线的桌面浏览器</p>
+          <div class="welcome-actions">
+            <button type="button" id="welcomeOpen">打开交付包…</button>
+            <button type="button" id="welcomeProjects" class="linkish">项目管理…</button>
+          </div>
+          <h2>最近打开</h2>
+          <div id="welcomeRecent" class="welcome-recent"></div>
+        </div>
+      </div>
       <div id="emptyState" class="empty-state" hidden>
         <p class="empty-title">尚未打开工程</p>
-        <p>请通过菜单 <strong>文件 → 打开交付包…</strong> 选择服务器生成的 zip。</p>
-        <p class="empty-sub">带 <code>-ref</code> 跑过的交付包才会出现参考基因组与共线性轨。</p>
+        <p>请通过菜单 <strong>文件 → 打开交付包…</strong> 导入 zip，或 <strong>文件 → 项目管理…</strong> 打开已缓存的工程。</p>
+        <p class="empty-sub">相同交付包再次打开会直接复用本地缓存，无需重新解压。</p>
       </div>
       <div class="chrom-overview" id="chromOverview" title="点击染色体高亮多选，点「确定」后只看所选共线；拖动定位橙框">
         <div class="overview-toolbar" id="overviewToolbar">
@@ -155,14 +176,17 @@
           <button type="button" id="btnOvApply" class="btn-ov-apply">确定</button>
           <button type="button" id="btnOvClearSel" class="linkish">清除</button>
           <button type="button" id="btnOvShowAll" class="linkish">显示全部</button>
-          <span class="ov-legend" title="标注图例">
-            <i class="lg gap"></i>Gap
-            <i class="lg zero"></i>零覆盖
-            <i class="lg low"></i>低覆盖
-            <i class="lg craq"></i>CRAQ
-            <i class="lg syn"></i>同染色体共线
-            <i class="lg xsyn"></i>跨染色体
-            <i class="lg telo"></i>有端粒
+          <span class="ov-legend" title="勾选要显示的标注；默认全部不显示"><span class="ov-legend-help" title="Gap：序列中的 N 间隙；零覆盖：reads 完全覆盖不到；低覆盖：覆盖低于阈值；CRAQ 组装错误：CRAQ 检出的 CRE/CSE/CRH/CSH；倒位/易位/重复/共线块：SyRI 结构变异与共线；端粒：染色体末端端粒重复">?</span>
+            <label class="lg-chk" title="序列中的 N 间隙"><input type="checkbox" data-legend="gap"><i class="lg gap"></i>Gap（N）</label>
+            <label class="lg-chk" title="reads 完全覆盖不到"><input type="checkbox" data-legend="zero"><i class="lg zero"></i>零覆盖</label>
+            <label class="lg-chk" title="覆盖低于阈值"><input type="checkbox" data-legend="low"><i class="lg low"></i>低覆盖</label>
+            <label class="lg-chk" title="CRAQ 检出的组装错误（CRE/CSE/CRH/CSH）"><input type="checkbox" data-legend="craq"><i class="lg craq"></i>CRAQ 组装错误</label>
+            <label class="lg-chk" title="SyRI 倒位"><input type="checkbox" data-legend="inv"><i class="lg inv"></i>倒位</label>
+            <label class="lg-chk" title="SyRI 易位"><input type="checkbox" data-legend="trans"><i class="lg xsyn"></i>易位</label>
+            <label class="lg-chk" title="SyRI 重复"><input type="checkbox" data-legend="dup"><i class="lg dup"></i>重复</label>
+            <label class="lg-chk" title="SyRI 共线块"><input type="checkbox" data-legend="syn"><i class="lg syn"></i>共线块</label>
+            <label class="lg-chk" title="染色体末端端粒重复"><input type="checkbox" data-legend="telo"><i class="lg telo"></i>端粒</label>
+          </span>
           </span>
         </div>
         <div class="overview-row">
@@ -228,6 +252,79 @@
         <button id="btnExportConfirm" value="export" type="submit">选择位置并导出</button>
       </menu>
     </form>
+  </dialog>
+
+  <dialog id="overviewPage" class="overview-page">
+    <div class="ovp-dragbar" id="ovpDragbar">
+      <span class="ovp-dragbar-title">AsmLens · 全基因组共线</span>
+      <span class="ovp-dragbar-hint">按住此条拖动窗口</span>
+    </div>
+    <div class="ovp-head">
+      <h2>全基因组共线</h2>
+      <span class="ovp-hint">点击染色体多选；拖动可定位；确定后进入主视图</span>
+      <span class="ovp-actions">
+        <button type="button" id="btnOvMode" class="linkish">切换环形图</button>
+        <button type="button" id="btnOvReorder" class="linkish">重排：关</button>
+        <label class="ovp-fmt">格式
+          <select id="ovpFormat">
+            <option value="png">PNG</option>
+            <option value="jpeg">JPEG</option>
+            <option value="svg">SVG</option>
+            <option value="pdf">PDF</option>
+          </select>
+        </label>
+        <button type="button" id="btnOvpExport" class="linkish">导出概览图</button>
+        <button type="button" id="btnOvpEnter" class="btn-ov-apply">进入主视图</button>
+        <button type="button" id="btnOvpClose" class="linkish">关闭</button>
+      </span>
+    </div>
+    <div class="ovp-stats" id="ovpStats"></div>
+    <div id="overviewPageHost"></div>
+    <div id="circosWrap" class="circos-wrap" hidden>
+      <div class="circos-main"><svg id="circosSvg" xmlns="http://www.w3.org/2000/svg"></svg></div>
+      <div id="circosPanel" class="circos-panel"></div>
+    </div>
+    <div id="ovpGhost" class="ovp-ghost" hidden></div>
+  </dialog>
+
+
+  <dialog id="themeDialog">
+    <form method="dialog" class="export-box theme-box">
+      <h2>配色方案</h2>
+      <p class="export-hint">选一套预设，或直接改颜色。改动立即生效。</p>
+      <div class="theme-presets" id="themePresets"></div>
+      <div class="theme-custom" id="themeCustom"></div>
+      <menu>
+        <button type="button" id="themeReset">恢复默认</button>
+        <button value="close" type="submit">完成</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="projectsDialog">
+    <div class="workspace-box">
+      <h2>项目管理</h2>
+      <p class="export-hint">已导入的交付包保存在本地工作区；再次打开同一 zip 会直接复用，无需重新解压。</p>
+      <p class="ws-meta" id="projectsMeta">—</p>
+      <div class="ws-list" id="projectsList"></div>
+      <menu>
+        <button type="button" id="btnProjectsRefresh">刷新</button>
+        <button type="button" id="btnProjectsClose">关闭</button>
+      </menu>
+    </div>
+  </dialog>
+
+  <dialog id="cacheDialog">
+    <div class="workspace-box">
+      <h2>清理缓存</h2>
+      <p class="export-hint">可清理历史临时目录，或删除未打开的本地工程缓存以释放磁盘空间。</p>
+      <div class="ws-stats" id="cacheStats">—</div>
+      <menu class="ws-actions">
+        <button type="button" id="btnClearTemp">清理临时缓存</button>
+        <button type="button" id="btnClearAll" class="danger">清理未打开工程</button>
+        <button type="button" id="btnCacheClose">关闭</button>
+      </menu>
+    </div>
   </dialog>
 
   <script src="/static/app.js"></script>

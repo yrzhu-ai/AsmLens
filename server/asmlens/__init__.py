@@ -1,6 +1,6 @@
 """AsmLens: IGV-like browser for assembly problem regions (coordinates only)."""
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 APP_NAME = "AsmLens"
 APP_NAME_ZH = "组装透镜"
 GITHUB_REPO = "yrzhu-ai/AsmLens"

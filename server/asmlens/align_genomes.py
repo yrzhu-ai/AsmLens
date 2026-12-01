@@ -76,12 +76,71 @@ def align_nucmer(
 
     with coords.open("w", encoding="utf-8") as fh:
         proc = subprocess.run(
-            ["show-coords", "-r", "-l", str(fdelta)],
+            # SyRI's documented MUMmer path uses ``show-coords -THrd``:
+            # T=tab, H=no header, r=sort by ref, d=direction columns (ref/query).
+            ["show-coords", "-THrd", str(fdelta)],
             stdout=fh, stderr=subprocess.PIPE, text=True,
         )
     if proc.returncode != 0:
         raise RuntimeError(f"show-coords failed: {proc.stderr}")
     return fdelta, coords
+
+
+def paf_to_coords(
+    paf: Path,
+    out_coords: Path,
+    *,
+    min_len: int = 1000,
+    min_identity: float = 80.0,
+) -> Path:
+    """
+    Convert a PAF (minimap2 -c) into the TSV SyRI expects:
+
+        refStart refEnd qryStart qryEnd lenRef lenQry identity dirRef dirQry refTag qryTag
+
+    Reverse alignments use descending coordinates and dirQry = -1, matching the
+    MUMmer ``show-coords -d`` layout that the SyRI path already consumes.
+    """
+    out_coords = Path(out_coords)
+    out_coords.parent.mkdir(parents=True, exist_ok=True)
+    kept = 0
+    with Path(paf).open(encoding="utf-8", errors="replace") as fin, out_coords.open(
+        "w", encoding="utf-8"
+    ) as fout:
+        for line in fin:
+            if not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 12:
+                continue
+            try:
+                q_s, q_e = int(parts[2]), int(parts[3])
+                strand = parts[4]
+                r_name = parts[5]
+                q_name = parts[0]
+                r_s, r_e = int(parts[7]), int(parts[8])
+                n_match, alen = int(parts[9]), int(parts[10])
+            except ValueError:
+                continue
+            if alen <= 0 or alen < min_len:
+                continue
+            identity = (n_match / alen) * 100.0
+            if identity < min_identity:
+                continue
+            if strand == "-":
+                cols = [r_e, r_s + 1, q_e, q_s + 1]
+                dir_q = -1
+            else:
+                cols = [r_s + 1, r_e, q_s + 1, q_e]
+                dir_q = 1
+            fout.write(
+                "\t".join(str(v) for v in cols + [
+                    abs(r_e - r_s), abs(q_e - q_s), f"{identity:.2f}", 1, dir_q,
+                ]) + f"\t{r_name}\t{q_name}\n"
+            )
+            kept += 1
+    print(f"[align] paf→coords: {kept} rows", flush=True)
+    return out_coords
 
 
 def paf_to_intervals(paf: Path, min_len: int = 1000, min_id: float = 0.9) -> List[dict]:
@@ -130,21 +189,26 @@ def coords_to_intervals(coords: Path, min_len: int = 1000, min_id: float = 90.0)
             if not line.strip() or line.startswith("/") or line.startswith("NUCMER") or "[S1]" in line or line.startswith("="):
                 continue
             parts = line.replace("|", " ").split()
-            if len(parts) < 11:
+            if len(parts) < 9:
                 continue
             try:
                 s1, e1, s2, e2 = map(int, parts[0:4])
                 idy = float(parts[6])
-                ref, qry = parts[-2], parts[-1]
             except ValueError:
                 continue
+            # `show-coords -THrd`: 11 fields = S1 E1 S2 E2 LEN1 LEN2 IDY dirRef dirQry ref qry
+            if len(parts) == 11 and parts[7].strip() in ("1", "-1"):
+                ref, qry = parts[9], parts[10]
+                strand = "-" if parts[8].strip().startswith("-") else "+"
+            else:
+                ref, qry = parts[-2], parts[-1]
+                strand = "+" if (e1 - s1) * (e2 - s2) > 0 else "-"
             alen = abs(e1 - s1) + 1
             if alen < min_len or idy < min_id:
                 continue
             # store 0-based half-open on both
             r0, r1 = (min(s1, e1) - 1, max(s1, e1))
             q0, q1 = (min(s2, e2) - 1, max(s2, e2))
-            strand = "+" if (e1 - s1) * (e2 - s2) > 0 else "-"
             hits.append(
                 {
                     "q_chrom": qry,

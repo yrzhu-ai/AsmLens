@@ -5,8 +5,6 @@ from __future__ import annotations
 import csv
 import json
 import sys
-import tempfile
-import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -15,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import APP_NAME, APP_NAME_ZH, GITHUB_REPO, UPDATE_CHECK_URL, __version__
+from . import binpack
 from .project import (
     count_problems,
     list_problems,
@@ -25,6 +24,7 @@ from .project import (
     resolve_problem_types,
     track_path,
 )
+from . import workspace
 
 
 def web_dir() -> Path:
@@ -54,6 +54,53 @@ def _version_tuple(v: str) -> tuple:
     while len(parts) < 3:
         parts.append(0)
     return tuple(parts[:3])
+
+
+def pick_bedgraph_level(root: Path, meta: Dict[str, Any], span: int) -> Optional[Path]:
+    """Choose the coarsest level that still gives ~2 bins per screen pixel."""
+    levels = meta.get("levels") or []
+    if not levels:
+        return None
+    target = 3000
+    chosen = levels[-1]
+    for item in levels:
+        try:
+            bin_size = int(item.get("level") or 0)
+        except (TypeError, ValueError):
+            continue
+        if bin_size and span / bin_size <= target:
+            chosen = item
+            break
+    path = Path(root) / str(chosen.get("file") or "")
+    return path if path.is_file() else None
+
+
+_BLOCK_CACHE: Dict[str, Any] = {}
+
+
+def _project_blocks(root: Path) -> list:
+    """Load query↔ref alignment blocks (PAF or coords) once per project."""
+    key = str(root)
+    paf = root / "ref_vs_query.paf"
+    coords = root / "ref_vs_query.coords"
+    src = paf if paf.is_file() else coords
+    if not src.is_file():
+        return []
+    stamp = (str(src), src.stat().st_mtime_ns)
+    if _BLOCK_CACHE.get("key") == key and _BLOCK_CACHE.get("stamp") == stamp:
+        return _BLOCK_CACHE.get("blocks") or []
+    from .align_genomes import coords_to_intervals, paf_to_intervals
+
+    rows = paf_to_intervals(paf) if src == paf else coords_to_intervals(coords)
+    blocks = [
+        {
+            "q_chrom": r["q_chrom"], "q_start": r["q_start"], "q_end": r["q_end"],
+            "r_chrom": r["r_chrom"], "r_start": r["r_start"], "r_end": r["r_end"],
+        }
+        for r in rows
+    ]
+    _BLOCK_CACHE.update({"key": key, "stamp": stamp, "blocks": blocks})
+    return blocks
 
 
 def create_app(project_dir: Path) -> FastAPI:
@@ -132,7 +179,27 @@ def create_app(project_dir: Path) -> FastAPI:
     def get_project() -> Dict[str, Any]:
         p = project()
         root = Path(p["_root"])
-        sizes = read_chrom_sizes(root / p["chrom_sizes"])
+        # Tolerate hand-made / legacy projects with a missing, renamed or
+        # malformed chrom.sizes — an exception here would blank the whole UI.
+        def _read_sizes(path: Path) -> Dict[str, int]:
+            try:
+                return read_chrom_sizes(path)
+            except (OSError, ValueError):
+                return {}
+
+        chrom_sizes_rel = p.get("chrom_sizes") or "chrom.sizes"
+        sizes: Dict[str, int] = {}
+        for cand in (
+            root / chrom_sizes_rel,
+            root / "chrom.sizes",
+            root / "query.fa.fai",
+            root / "ref.fa.fai",
+        ):
+            if not cand.is_file():
+                continue
+            sizes = _read_sizes(cand)
+            if sizes:
+                break
         from .project import parse_fai, write_chrom_sizes
 
         ref_sizes: Dict[str, int] = {}
@@ -140,20 +207,24 @@ def create_app(project_dir: Path) -> FastAPI:
         if ref_rel:
             ref_path = root / ref_rel
             if ref_path.is_file():
-                ref_sizes = read_chrom_sizes(ref_path)
+                ref_sizes = _read_sizes(ref_path)
         if not ref_sizes and (root / "ref.chrom.sizes").is_file():
-            ref_sizes = read_chrom_sizes(root / "ref.chrom.sizes")
+            ref_sizes = _read_sizes(root / "ref.chrom.sizes")
         if not ref_sizes and (root / "ref.fa.fai").is_file():
-            ref_sizes = parse_fai(root / "ref.fa.fai")
-            # backfill missing ref.chrom.sizes so desktop/bundles keep reference
             try:
-                write_chrom_sizes(root / "ref.chrom.sizes", ref_sizes)
-                if not p.get("ref_chrom_sizes"):
-                    p["ref_chrom_sizes"] = "ref.chrom.sizes"
-                    from .project import save_project
-                    save_project(root, {k: v for k, v in p.items() if not str(k).startswith("_")})
-            except OSError:
-                pass
+                ref_sizes = parse_fai(root / "ref.fa.fai")
+            except (OSError, ValueError):
+                ref_sizes = {}
+            # backfill missing ref.chrom.sizes so desktop/bundles keep reference
+            if ref_sizes:
+                try:
+                    write_chrom_sizes(root / "ref.chrom.sizes", ref_sizes)
+                    if not p.get("ref_chrom_sizes"):
+                        p["ref_chrom_sizes"] = "ref.chrom.sizes"
+                        from .project import save_project
+                        save_project(root, {k: v for k, v in p.items() if not str(k).startswith("_")})
+                except OSError:
+                    pass
         tracks = p.get("tracks", []) or []
         has_ref_track = any(
             (t.get("genome") == "ref")
@@ -173,6 +244,8 @@ def create_app(project_dir: Path) -> FastAPI:
             "summary": p.get("summary", {}),
             "chromosomes": [{"id": c, "length": n} for c, n in sizes.items()],
             "ref_chromosomes": [{"id": c, "length": n} for c, n in ref_sizes.items()],
+            "chrom_pairs": p.get("chrom_pairs") or {},
+            "read_pack": p.get("read_pack") or {},
             "has_ref": len(ref_sizes) > 0 or has_ref_track,
             "problem_count": count_problems(p),
         }
@@ -263,33 +336,121 @@ def create_app(project_dir: Path) -> FastAPI:
             return json.loads(sp.read_text(encoding="utf-8"))
         return {}
 
-    @app.post("/api/open_bundle")
-    async def open_bundle(file: UploadFile = File(...)) -> Dict[str, Any]:
-        """Load a delivery zip chosen from the UI after the window is open."""
-        name = file.filename or "bundle.zip"
-        if not name.lower().endswith(".zip"):
-            raise HTTPException(400, "请选择 asmlens_bundle_*.zip 交付包")
-        tmp_root = Path(tempfile.mkdtemp(prefix="asmlens_upload_"))
-        zip_path = tmp_root / name
-        data = await file.read()
-        zip_path.write_bytes(data)
-        extract_dir = tmp_root / "extracted"
-        extract_dir.mkdir(parents=True, exist_ok=True)
+    @app.get("/api/qc")
+    def get_qc() -> Dict[str, Any]:
+        """External QC report (qc.json) written by the analysis pipeline."""
+        root = Path(state["project_dir"])
+        path = root / "qc.json"
+        if not path.is_file():
+            return {"available": False, "qc": None}
         try:
-            with zipfile.ZipFile(zip_path) as zf:
-                zf.extractall(extract_dir)
-        except zipfile.BadZipFile as exc:
-            raise HTTPException(400, f"无效的 zip：{exc}") from exc
-        found = list(extract_dir.rglob("project.json"))
-        if not found:
-            raise HTTPException(400, "压缩包内未找到 project.json")
-        state["project_dir"] = found[0].parent.resolve()
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"available": False, "qc": None, "error": str(exc)}
+        return {"available": True, "qc": data}
+
+    @app.get("/api/agent/capabilities")
+    def agent_capabilities(versions: bool = False) -> Dict[str, Any]:
+        """Machine-readable capability manifest for the desktop chat / an agent."""
+        from . import agent
+
+        return agent.describe(with_versions=bool(versions))
+
+    @app.get("/api/workspace")
+    def get_workspace() -> Dict[str, Any]:
+        """Persistent project list + cache stats."""
+        stats = workspace.cache_stats()
+        stats["current_path"] = str(state["project_dir"])
+        return stats
+
+    @app.post("/api/workspace/open/{project_id}")
+    def open_saved_project(project_id: str) -> Dict[str, Any]:
+        entry = workspace.get_project_entry(project_id)
+        if not entry:
+            raise HTTPException(404, f"未找到本地工程 {project_id}")
+        project_dir = Path(entry["project_dir"])
+        if not (project_dir / "project.json").is_file():
+            raise HTTPException(404, "本地工程文件已丢失，请重新导入交付包")
+        state["project_dir"] = project_dir.resolve()
+        # bump opened_at
+        entry["opened_at"] = workspace._now_iso()
+        workspace._upsert_entry(entry)
         p = project()
         return {
             "ok": True,
-            "name": p.get("name"),
+            "id": project_id,
+            "name": p.get("name") or entry.get("name"),
             "path": str(state["project_dir"]),
             "problem_count": count_problems(p),
+            "reused": True,
+        }
+
+    @app.delete("/api/workspace/projects/{project_id}")
+    def delete_saved_project(project_id: str) -> Dict[str, Any]:
+        entry = workspace.get_project_entry(project_id)
+        if not entry:
+            raise HTTPException(404, f"未找到本地工程 {project_id}")
+        cur = Path(state["project_dir"]).resolve()
+        was_current = False
+        try:
+            was_current = Path(entry.get("project_dir") or "").resolve() == cur
+        except OSError:
+            was_current = False
+        info = workspace.remove_project(project_id, delete_files=True)
+        if was_current:
+            state["project_dir"] = workspace.ensure_empty_project()
+            info["switched_to_empty"] = True
+        return info
+
+    @app.post("/api/workspace/cache/clear")
+    def clear_workspace_cache(mode: str = Query("temp")) -> Dict[str, Any]:
+        """
+        mode=temp  — remove tempfile asmlens_* leftovers
+        mode=all   — remove all imported project caches (except keep_current)
+        mode=orphans — same as clearing imports not in registry (handled in all)
+        """
+        mode = (mode or "temp").lower()
+        if mode == "temp":
+            return workspace.clear_temp_cache()
+        if mode in ("all", "imports"):
+            keep = []
+            cur = Path(state["project_dir"]).resolve()
+            for item in workspace.list_projects():
+                try:
+                    if Path(item["project_dir"]).resolve() == cur:
+                        keep.append(item["id"])
+                except (OSError, KeyError):
+                    continue
+            out = workspace.clear_all_imports(keep_ids=keep)
+            out["kept_current"] = keep
+            # also sweep temp
+            tmp = workspace.clear_temp_cache()
+            out["temp"] = tmp
+            out["bytes_freed"] = int(out.get("bytes_freed") or 0) + int(tmp.get("bytes_freed") or 0)
+            return out
+        raise HTTPException(400, "mode 应为 temp 或 all")
+
+    @app.post("/api/open_bundle")
+    async def open_bundle(file: UploadFile = File(...)) -> Dict[str, Any]:
+        """Import delivery zip into persistent workspace (reuse if already imported)."""
+        name = file.filename or "bundle.zip"
+        if not name.lower().endswith(".zip"):
+            raise HTTPException(400, "请选择 asmlens_bundle_*.zip 交付包")
+        data = await file.read()
+        try:
+            project_dir, entry, reused = workspace.import_bundle_bytes(data, source_name=name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        state["project_dir"] = Path(project_dir).resolve()
+        p = project()
+        return {
+            "ok": True,
+            "id": entry.get("id"),
+            "name": p.get("name") or entry.get("name"),
+            "path": str(state["project_dir"]),
+            "problem_count": count_problems(p),
+            "reused": reused,
+            "cache_dir": entry.get("cache_dir"),
         }
 
     @app.get("/api/tracks/{track_id}")
@@ -309,10 +470,175 @@ def create_app(project_dir: Path) -> FastAPI:
         if end <= start:
             raise HTTPException(400, "end must be > start")
         if meta.get("type") == "bedgraph":
+            level_path = pick_bedgraph_level(Path(p["_root"]), meta, end - start)
+            if level_path is not None:
+                path = level_path
             feats = query_bedgraph(path, chrom, start, end, limit=limit)
         else:
             feats = query_bed(path, chrom=chrom, start=start, end=end, limit=limit)
         return {"track": meta, "features": feats}
+
+    @app.get("/api/map_interval")
+    def map_interval(
+        chrom: str,
+        start: int = Query(0, ge=0),
+        end: int = Query(..., gt=0),
+        frm: str = "query",
+        to: str = "ref",
+    ) -> Dict[str, Any]:
+        """Map an interval through real alignment blocks (not proportional)."""
+        p = project()
+        blocks = _project_blocks(Path(p["_root"]))
+        if frm == to or not blocks:
+            return {"ok": False}
+        src_key = "q" if frm == "query" else "r"
+        dst_key = "r" if to == "ref" else "q"
+        hits = []
+        for b in blocks:
+            if b[f"{src_key}_chrom"] != chrom:
+                continue
+            s0, s1 = b[f"{src_key}_start"], b[f"{src_key}_end"]
+            ov0, ov1 = max(start, s0), min(end, s1)
+            if ov1 <= ov0 or s1 <= s0:
+                continue
+            d0, d1 = b[f"{dst_key}_start"], b[f"{dst_key}_end"]
+            span_s = s1 - s0
+            span_d = d1 - d0
+            t0 = d0 + (ov0 - s0) / span_s * span_d
+            t1 = d0 + (ov1 - s0) / span_s * span_d
+            hits.append((b[f"{dst_key}_chrom"], min(t0, t1), max(t0, t1)))
+        if not hits:
+            return {"ok": False}
+        target_chrom = max({h[0] for h in hits}, key=lambda c: sum(1 for h in hits if h[0] == c))
+        same = [h for h in hits if h[0] == target_chrom]
+        return {
+            "ok": True,
+            "chrom": target_chrom,
+            "start": int(min(h[1] for h in same)),
+            "end": int(max(h[2] for h in same)),
+            "blocks": len(same),
+        }
+
+    @app.get("/api/circos")
+    def get_circos(genome: str = "query", level: int = 10000) -> Dict[str, Any]:
+        """Whole-genome series for the circular plot (coverage bins)."""
+        proj = state.get("project") or {}
+        proj_dir = Path(state["project_dir"])
+        bins_dir = proj_dir / "bins"
+        sizes_key = "ref_chrom_sizes" if genome == "ref" else "chrom_sizes"
+        sizes = proj.get(sizes_key) or {}
+        if isinstance(sizes, str):
+            try:
+                sizes = read_chrom_sizes(proj_dir / sizes)
+            except (OSError, ValueError):
+                sizes = {}
+        if not sizes:
+            try:
+                sizes = read_chrom_sizes(Path(state["project_dir"]) / ("ref.chrom.sizes" if genome == "ref" else "query.chrom.sizes"))
+            except (OSError, ValueError):
+                sizes = {}
+        prefix = "ref" if genome == "ref" else "query"
+        wanted = [f"{prefix}_coverage", f"{prefix}_coverage_hifi", f"{prefix}_coverage_ont"]
+        out: Dict[str, Any] = {}
+        for tid in wanted:
+            idx = bins_dir / f"{tid}.json"
+            if not idx.is_file():
+                continue
+            series = {}
+            try:
+                meta = json.loads(idx.read_text(encoding="utf-8"))
+                lv = (meta.get("levels") or {}).get(str(level)) or {}
+                bin_size = int(lv.get("bin") or level)
+                lens = {c: int(v.get("count", 0)) * bin_size
+                        for c, v in (lv.get("chroms") or {}).items()}
+            except (OSError, ValueError):
+                lens = {}
+            for chrom, length in (lens or sizes or {}).items():
+                try:
+                    res = binpack.query_bins(idx, chrom=chrom, start=0, end=int(length), level=level)
+                except (OSError, ValueError, KeyError):
+                    res = None
+                if res:
+                    series[chrom] = res
+            if series:
+                out[tid] = series
+        gc = {}
+        for key in ("query", "ref"):
+            f = proj_dir / "bins" / f"gc_{key}.json"
+            if f.is_file():
+                try:
+                    gc[key] = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+        return {"ok": True, "genome": genome, "level": level, "tracks": out, "gc": gc, "lengths": sizes}
+
+    @app.get("/api/bins")
+    def get_bins(
+        track: str,
+        chrom: str,
+        start: int = Query(0, ge=0),
+        end: int = Query(..., gt=0),
+        level: int = 0,
+    ) -> Dict[str, Any]:
+        """uint16 multi-resolution coverage bins (compact, seekable)."""
+        p = project()
+        meta = next((t for t in p["tracks"] if t["id"] == track), None)
+        bins = (meta or {}).get("bins") or {}
+        if not bins.get("index"):
+            raise HTTPException(404, f"No bins for track {track}")
+        from .binpack import query_bins
+
+        res = query_bins(
+            Path(p["_root"]) / bins["index"],
+            chrom=chrom,
+            start=start,
+            end=end,
+            level=level or None,
+        )
+        if not res:
+            raise HTTPException(404, "No bins in range")
+        return res
+
+    @app.get("/api/reads")
+    def get_reads(
+        genome: str,
+        read_type: str,
+        chrom: str,
+        start: int = Query(0, ge=0),
+        end: int = Query(..., gt=0),
+        max: int = 3000,
+    ) -> Dict[str, Any]:
+        """Real read alignments for IGV-style ribbons (compact pack, no BAM)."""
+        p = project()
+        pack = p.get("read_pack") or {}
+        manifest = pack.get("manifest") or {}
+        if not manifest.get("files"):
+            return {"available": False, "reads": [], "track": None}
+        from .readpack import query_reads
+
+        reads = query_reads(
+            Path(p["_root"]),
+            manifest,
+            genome=genome,
+            read_type=read_type,
+            chrom=chrom,
+            start=start,
+            end=end,
+            max_reads=max,
+        )
+        return {
+            "available": True,
+            "reads": reads,
+            "count": len(reads),
+            "total": next(
+                (
+                    f["count"]
+                    for f in manifest["files"]
+                    if f["genome"] == genome and f["read_type"] == read_type and f["chrom"] == chrom
+                ),
+                0,
+            ),
+        }
 
     static = web_dir()
     if static.is_dir():

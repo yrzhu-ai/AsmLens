@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .qc_tools import script_cmd
+
 
 def which(name: str) -> Optional[str]:
     return shutil.which(name)
@@ -49,8 +51,7 @@ def run_genomesyn2(
         except OSError:
             shutil.copy2(src, dst)
 
-    cmd = [
-        exe,
+    cmd = script_cmd(exe) + [
         "--align", align,
         "--genome", str(fa_data),
         "--outdir", str(result),

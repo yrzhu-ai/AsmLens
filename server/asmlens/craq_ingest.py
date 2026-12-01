@@ -88,6 +88,9 @@ def copy_craq_tracks(
                 "color": colors.get(track_id, "#666666"),
                 "height": 28,
                 "kind": kind,
+                "genome": "query",
+                # fold into the coverage track as coloured overlays, not own rows
+                "ui": "overlay",
             }
         )
     return track_metas, buckets

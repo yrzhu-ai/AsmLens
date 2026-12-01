@@ -72,7 +72,13 @@ def windows_tsv_to_low_qv_bed(
             parts = line.rstrip("\n").split("\t")
             rows.append(parts)
 
-    starts = [int(r[idx[start_col]]) for r in rows[:100] if r[idx[start_col]].lstrip("-").isdigit()]
+    starts = []
+    for r in rows[:100]:
+        if len(r) <= idx[start_col]:
+            continue
+        v = r[idx[start_col]].strip()
+        if v.lstrip("-").isdigit():
+            starts.append(int(v))
     one_based = bool(starts) and min(starts) >= 1
 
     n = 0

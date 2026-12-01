@@ -81,6 +81,8 @@ PROBLEM_CATEGORY_TYPES: Dict[str, List[str]] = {
         "COLLINEAR", "INV", "TRANS", "DUP", "NOTAL",
         "SYRI_SYN", "SYRI_INV", "SYRI_TRANS", "SYRI_DUP", "SYRI_NOTAL",
         "SYRI_INVTR", "SYRI_INVDP",
+        # 其余 SyRI 注释类型（syri_hooks.SYRI_COLORS）也要能被 category=synteny 取到
+        "SYRI_CPG", "SYRI_CPL", "SYRI_TDM", "SYRI_HDR",
     ],
 }
 
@@ -90,9 +92,17 @@ def _parse_problem_row(header: List[str], cols: List[str]) -> Optional[Dict[str,
     try:
         row["start"] = int(row.get("start", 0))
         row["end"] = int(row.get("end", 0))
-        row["length"] = int(row.get("length", row["end"] - row["start"]))
-    except ValueError:
+    except (TypeError, ValueError):
         return None
+    # `length` may be absent or blank (older writers / appended tables) — do not
+    # drop the row, derive it from the coordinates instead.
+    try:
+        length = int(row.get("length") or 0)
+    except (TypeError, ValueError):
+        length = 0
+    if length <= 0:
+        length = max(0, row["end"] - row["start"] + 1)
+    row["length"] = length
     return row
 
 

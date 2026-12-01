@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -18,10 +19,38 @@ def _paths(values) -> list:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    from . import qc_tools
     from .pipeline import RunConfig, run_pipeline
+
+    # ---- resolve the QC plan first: --qc-plan works without -q ----
+    groups = qc_tools.resolve_groups(
+        getattr(args, "qc", None), bool(getattr(args, "repeat", False))
+    )
+    reads = _paths(args.hifi) + _paths(args.clr) + _paths(args.ont) + _paths(args.Illumina)
+    bams = _paths(getattr(args, "bam", None) or getattr(args, "query_bam", None))
+    enabled = qc_tools.resolve_steps(
+        groups,
+        getattr(args, "skip", None),
+        has_reference=bool(args.ref),
+        has_reads=bool(reads),
+        have_bam=bool(bams),
+    )
+    if getattr(args, "qc_plan", False):
+        print(qc_tools.format_plan(qc_tools.plan_rows(enabled, qc_tools.availability())))
+        return 0
 
     if not getattr(args, "q", None):
         raise SystemExit("error: -q / --query is required (assembly FASTA to evaluate)")
+
+    align_mode = getattr(args, "align_mode", None)
+    if not align_mode:
+        # nucmer only pays off when SyRI can actually consume its coords
+        align_mode = "minimap2"
+        if args.ref and enabled.get("syri") and qc_tools.tool_path("syri"):
+            align_mode = "nucmer"
+    run_syri = bool(getattr(args, "run_syri", False)) or bool(
+        args.ref and enabled.get("syri")
+    )
 
     cfg = RunConfig(
         query=Path(args.q),
@@ -32,7 +61,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         clr=_paths(args.clr),
         ont=_paths(args.ont),
         illumina=_paths(args.Illumina),
-        query_bam=_paths(getattr(args, "bam", None) or getattr(args, "query_bam", None)),
+        query_bam=bams,
         ref_bam=_paths(getattr(args, "ref_bam", None)),
         name=args.name,
         min_length=args.min_length,
@@ -40,14 +69,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         depth_window=args.depth_window,
         keep_bam=args.keep_bam,
         mapq=args.mapq,
-        align_mode=args.align_mode,
-        run_syri=args.run_syri,
+        align_mode=align_mode,
+        read_sample=getattr(args, "read_sample", 1) or 1,
+        read_min_len=getattr(args, "read_min_len", 0) or 0,
+        run_syri=run_syri,
         run_genomesyn=getattr(args, "run_genomesyn", False),
         map_reads_to_ref=not args.no_map_reads_to_ref,
         craq_dir=Path(args.craq_dir) if args.craq_dir else None,
+        inspector_dir=Path(getattr(args, "inspector_dir", None)) if getattr(args, "inspector_dir", None) else None,
         qv_bed=Path(args.qv_bed) if args.qv_bed else None,
         qv_tsv=Path(args.qv_tsv) if args.qv_tsv else None,
         max_qv=args.max_qv,
+        qc_groups=",".join(groups),
+        qc_skip=getattr(args, "skip", None) or "",
+        busco_lineage=getattr(args, "busco_lineage", "embryophyta_odb10"),
+        merqury_k=int(getattr(args, "merqury_k", 21) or 21),
+        clade=getattr(args, "clade", "plant"),
+        repeat_species=getattr(args, "repeat_species", "others"),
     )
     run_pipeline(cfg)
     return 0
@@ -84,15 +122,27 @@ def add_run_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mapq", type=int, default=20, help="Min mapping quality")
     p.add_argument("--keep-bam", action="store_true", help="Keep intermediate BAM files")
     p.add_argument(
+        "--read-sample",
+        type=int,
+        default=1,
+        help="keep 1 of N reads in the desktop read pack (wheat: 8-16)",
+    )
+    p.add_argument(
+        "--read-min-len",
+        type=int,
+        default=0,
+        help="only pack reads at least this long (wheat: 5000)",
+    )
+    p.add_argument(
         "--align-mode",
         choices=["minimap2", "nucmer"],
-        default="minimap2",
-        help="Genome–genome aligner for -ref vs -q",
+        default=None,
+        help="基因组比对程序；默认：有 -ref 且 SyRI 可用时用 nucmer，否则 minimap2",
     )
     p.add_argument(
         "--run-syri",
         action="store_true",
-        help="跑 SyRI 结构变异（建议 --align-mode nucmer；结果写入共线性/变异轨）",
+        help="强制跑 SyRI 结构变异（默认已在有 -ref 且未 --skip syri 时自动运行）",
     )
     p.add_argument(
         "--run-genomesyn",
@@ -103,6 +153,11 @@ def add_run_arguments(p: argparse.ArgumentParser) -> None:
         "--no-map-reads-to-ref",
         action="store_true",
         help="Only map/cover -q (skip reads→ref coverage)",
+    )
+    p.add_argument(
+        "--inspector-dir",
+        default=None,
+        help="Inspector ?????BED/TSV?????? CRAQ ??",
     )
     p.add_argument(
         "--craq-dir", "--craq",
@@ -118,7 +173,86 @@ def add_run_arguments(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--qv-tsv", default=None, help="已有窗口 QV 表（TSV）")
     p.add_argument("--max-qv", type=float, default=30.0, help="QV cutoff for --qv-tsv")
+    # ---- QC plan: which external quality checks to run ----
+    from . import qc_tools as _qc
+
+    p.add_argument(
+        "--qc",
+        default=None,
+        help=(
+            "启用的检测组（逗号分隔）：coverage,contiguity,completeness,accuracy,"
+            "error,synteny,centromere,repeat,all,none；"
+            f"默认 {_qc.DEFAULT_GROUPS}（不含 repeat）"
+        ),
+    )
+    p.add_argument(
+        "--skip",
+        default=None,
+        help="跳过步骤或组：quast,busco,merqury,craq,syri,telomere,centromere,repeat,coverage",
+    )
+    p.add_argument(
+        "--repeat",
+        action="store_true",
+        help="运行重复序列注释（EDTA，慢；默认关闭）",
+    )
+    p.add_argument(
+        "--qc-plan",
+        action="store_true",
+        help="只打印检测计划与工具可用性（不跑分析）",
+    )
+    p.add_argument(
+        "--busco-lineage",
+        default="embryophyta_odb10",
+        help="BUSCO 谱系数据集（默认 embryophyta_odb10，植物）",
+    )
+    p.add_argument("--merqury-k", type=int, default=21, help="Merqury k-mer 大小")
+    p.add_argument(
+        "--clade",
+        choices=["plant", "animal", "other"],
+        default="plant",
+        help="端粒重复类型（quarTeT TeloExplorer）",
+    )
+    p.add_argument(
+        "--repeat-species",
+        default="others",
+        help="EDTA --species（如 Triticum_aestivum / Oryza_sativa）",
+    )
     p.set_defaults(func=cmd_run)
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    """JSON-in / JSON-out commands for an external LLM agent."""
+    from . import agent
+
+    return agent.cli(args)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Paper-ready statistics report for an existing project directory."""
+    from . import report as report_mod
+    from .agent import _utf8_stdout
+
+    _utf8_stdout()
+    langs = ("zh", "en") if args.lang == "both" else (args.lang,)
+    try:
+        info = report_mod.generate(
+            Path(args.project),
+            Path(args.out) if args.out else None,
+            langs=langs,
+            docx=not args.no_docx,
+        )
+    except FileNotFoundError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    html_path = Path(info["out"]) / "report.html"
+    print(f"[report] 打开报告：{html_path}", file=sys.stderr)
+    if not info.get("docx"):
+        print(
+            f"[report] 未生成 docx：{info.get('docx_skipped_reason') or '已关闭'}",
+            file=sys.stderr,
+        )
+    return 0
+
 
 def cmd_prepare(args: argparse.Namespace) -> int:
     from .prepare import prepare_project
@@ -154,19 +288,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _resolve_project(path: Path) -> Path:
-    """Accept project directory or delivery zip → project dir."""
+    """Accept project directory or delivery zip → persistent import / project dir."""
+    from . import workspace
+
     project = Path(path).resolve()
     if project.suffix.lower() == ".zip":
-        import tempfile
-        import zipfile
-
-        tmp = Path(tempfile.mkdtemp(prefix="asmlens_bundle_"))
-        with zipfile.ZipFile(project) as zf:
-            zf.extractall(tmp)
-        found = list(tmp.rglob("project.json"))
-        if not found:
-            raise FileNotFoundError(f"压缩包内未找到 project.json: {project}")
-        return found[0].parent
+        project_dir, _entry, reused = workspace.import_bundle_file(project)
+        if reused:
+            _desktop_log(f"[desktop] 复用本地缓存工程: {project_dir}")
+        else:
+            _desktop_log(f"[desktop] 已导入交付包到本地工作区: {project_dir}")
+        return project_dir
     if not (project / "project.json").is_file():
         raise FileNotFoundError(f"目录中缺少 project.json: {project}")
     return project
@@ -174,30 +306,9 @@ def _resolve_project(path: Path) -> Path:
 
 def _empty_starter_project() -> Path:
     """Blank project so the desktop UI can open without demo_project."""
-    import json
-    import tempfile
+    from . import workspace
 
-    root = Path(tempfile.mkdtemp(prefix="asmlens_empty_"))
-    (root / "tracks").mkdir(exist_ok=True)
-    (root / "chrom.sizes").write_text("", encoding="utf-8")
-    (root / "problems.tsv").write_text(
-        "chrom\tstart\tend\ttype\tsource\tnote\n", encoding="utf-8"
-    )
-    project = {
-        "name": "AsmLens",
-        "version": 1,
-        "chrom_sizes": "chrom.sizes",
-        "problems_file": "problems.tsv",
-        "tracks": [],
-        "tables": {},
-        "defaults": {},
-        "summary": {},
-        "empty": True,
-    }
-    (root / "project.json").write_text(
-        json.dumps(project, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    return root
+    return workspace.ensure_empty_project()
 
 
 def _stop_proc(proc) -> None:
@@ -312,6 +423,39 @@ def _desktop_qt_window(
         win.setWindowIcon(app.windowIcon())
 
     view = QWebEngineView()
+
+    def _on_download(item) -> None:
+        """
+        Qt WebEngine has no ``window.showSaveFilePicker`` and silently drops
+        downloads unless a handler accepts them — without this, 导出图片 did
+        nothing inside the desktop exe.
+        """
+        try:
+            from PySide6.QtWidgets import QFileDialog
+
+            default = str(Path.home() / (item.downloadFileName() or "asmlens_export"))
+            path, _sel = QFileDialog.getSaveFileName(win, "保存导出文件", default)
+            if not path:
+                item.cancel()
+                _desktop_log("[desktop] download cancelled by user")
+                return
+            target = Path(path)
+            item.setDownloadDirectory(str(target.parent))
+            item.setDownloadFileName(target.name)
+            item.accept()
+            _desktop_log(f"[desktop] download → {target}")
+        except Exception as exc:  # noqa: BLE001
+            _desktop_log(f"[desktop] download handler failed: {exc}")
+            try:
+                item.cancel()
+            except Exception:
+                pass
+
+    try:
+        view.page().profile().downloadRequested.connect(_on_download)
+    except Exception as exc:  # noqa: BLE001
+        _desktop_log(f"[desktop] download handler unavailable: {exc}")
+
     settings = view.settings()
     settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
     settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
@@ -488,7 +632,7 @@ def cmd_desktop(args: argparse.Namespace) -> int:
         return 5
 
 
-_SUBCOMMANDS = frozenset({"run", "prepare", "serve", "desktop"})
+_SUBCOMMANDS = frozenset({"run", "prepare", "serve", "desktop", "agent", "report"})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -552,6 +696,53 @@ def build_parser() -> argparse.ArgumentParser:
     desk.add_argument("--width", type=int, default=1400)
     desk.add_argument("--height", type=int, default=900)
     desk.set_defaults(func=cmd_desktop)
+
+    agent = sub.add_parser(
+        "agent",
+        help="给智能体用的 JSON 接口：describe / scan / plan / run / status / bundle",
+        description="每个子命令都只输出一个 JSON 对象；日志写到文件，不污染 stdout。",
+    )
+    agent_sub = agent.add_subparsers(dest="agent_command", required=True)
+
+    d = agent_sub.add_parser("describe", help="能力清单：命令、spec 字段、QC 步骤、约束")
+    d.add_argument("--no-versions", action="store_true", help="跳过工具版本探测（更快）")
+
+    s = agent_sub.add_parser("scan", help="扫描机器上的 FASTA/reads/BAM/CRAQ/QV/工程")
+    s.add_argument("--root", action="append", default=None, help="扫描根目录（可多次）")
+    s.add_argument("--depth", type=int, default=3, help="目录深度上限")
+    s.add_argument("--max-files", type=int, default=20000, help="最多检查的文件数")
+
+    agent_sub.add_parser("ssh-check", help="检查本机 SSH 密钥并给出配置命令（不读取私钥）")
+
+    pl = agent_sub.add_parser("plan", help="校验 spec 并解析检测计划（不执行）")
+    pl.add_argument("--spec", required=True, help="spec JSON 文件路径")
+
+    rn = agent_sub.add_parser("run", help="执行流水线；状态写入 OUT/agent_job.json")
+    rn.add_argument("--spec", required=True, help="spec JSON 文件路径")
+    rn.add_argument("--background", action="store_true", help="后台运行（服务器端）")
+
+    st = agent_sub.add_parser("status", help="查询 job 状态与日志尾部")
+    st.add_argument("--out", required=True, help="输出目录")
+
+    bd = agent_sub.add_parser("bundle", help="给出最新交付包的下载信息（路径/大小/sha256）")
+    bd.add_argument("--out", required=True, help="输出目录")
+
+    agent.set_defaults(func=cmd_agent, agent_command=None)
+
+    rep = sub.add_parser(
+        "report",
+        help="生成论文用统计报告（Markdown / HTML / CSV / DOCX + 中英文方法段）",
+    )
+    rep.add_argument("-p", "--project", required=True, help="工程目录（project.json 所在）")
+    rep.add_argument("-o", "--out", default=None, help="报告输出目录（默认 PROJECT/report）")
+    rep.add_argument(
+        "--lang",
+        choices=["zh", "en", "both"],
+        default="zh",
+        help="方法段语言（默认 zh）",
+    )
+    rep.add_argument("--no-docx", action="store_true", help="不生成 docx")
+    rep.set_defaults(func=cmd_report)
 
     return p
 

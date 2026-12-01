@@ -221,6 +221,70 @@ def merge_problems(
     return n
 
 
+def write_bedgraph_levels(
+    bedgraph: Path,
+    out_dir: Path,
+    base_name: str,
+    *,
+    levels: Sequence[int] = (10_000, 100_000, 1_000_000),
+) -> List[dict]:
+    """
+    Build coarser bedGraph levels from an existing (fine) one.
+
+    Wheat-scale genomes produce hundreds of MB at 1 kb; the desktop only needs
+    ~2 values per screen pixel, so the API picks a level by requested span and
+    JSON payloads stay small at any zoom. Levels are weighted means of the fine
+    bins, so the peak heights remain comparable.
+    """
+    bedgraph = Path(bedgraph)
+    out_dir = Path(out_dir)
+    if not bedgraph.is_file():
+        return []
+    by_chrom: dict[str, list[tuple[int, int, float]]] = {}
+    with bedgraph.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 4:
+                continue
+            try:
+                s, e, v = int(parts[1]), int(parts[2]), float(parts[3])
+            except ValueError:
+                continue
+            if e <= s:
+                continue
+            by_chrom.setdefault(parts[0], []).append((s, e, v))
+
+    written: List[dict] = []
+    for level in levels:
+        level = int(level)
+        if level <= 0:
+            continue
+        path = out_dir / f"{base_name}.{level // 1000}kb.bedgraph"
+        with path.open("w", encoding="utf-8") as fh:
+            for chrom, rows in by_chrom.items():
+                rows.sort(key=lambda r: r[0])
+                win_start = None
+                acc = 0.0
+                acc_bp = 0
+                for s, e, v in rows:
+                    if win_start is None:
+                        win_start = (s // level) * level
+                    target = (s // level) * level
+                    if target != win_start and acc_bp:
+                        fh.write(f"{chrom}\t{win_start}\t{win_start + level}\t{acc / acc_bp:.3f}\n")
+                        win_start = target
+                        acc = 0.0
+                        acc_bp = 0
+                    acc += v * (e - s)
+                    acc_bp += e - s
+                if acc_bp and win_start is not None:
+                    fh.write(f"{chrom}\t{win_start}\t{win_start + level}\t{acc / acc_bp:.3f}\n")
+        written.append({"level": level, "file": f"tracks/{path.name}"})
+    if written:
+        print(f"[run] bedGraph levels: {[w['level'] for w in written]}", flush=True)
+    return written
+
+
 def downsample_depth_bedgraph(
     depth_path: Path,
     out_path: Path,
@@ -234,58 +298,68 @@ def downsample_depth_bedgraph(
     """
     chrom_set = set(chrom_filter) if chrom_filter else None
     out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    window = max(1, int(window or 1))
     n_windows = 0
     cur_chrom: Optional[str] = None
     win_start = 0
     win_sum = 0.0
     win_n = 0
+    chrom_len = 0  # last base seen on the current chromosome
 
-    def flush(chrom: str, start: int, end: int, total: float, count: int) -> None:
+    # One open handle for the whole file: the previous implementation opened and
+    # closed the output once per window (≈3M syscalls for a 3 Gb genome at w=1 kb).
+    out_fh = out_path.open("w", encoding="utf-8")
+
+    def flush() -> None:
+        """Write the currently accumulated window (clipped to chromosome end)."""
         nonlocal n_windows
-        if count <= 0 or end <= start:
+        if cur_chrom is None or win_n <= 0:
             return
-        mean = total / count
-        with out_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{chrom}\t{start}\t{end}\t{mean:.3f}\n")
+        end = win_start + window
+        if chrom_len:
+            end = min(end, chrom_len)
+        if end <= win_start:
+            return
+        out_fh.write(f"{cur_chrom}\t{win_start}\t{end}\t{win_sum / win_n:.3f}\n")
         n_windows += 1
 
-    if out_path.exists():
-        out_path.unlink()
-    out_path.write_text("", encoding="utf-8")
-
-    with Path(depth_path).open(encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            parts = line.split()
-            if len(parts) < 3:
-                continue
-            chrom = parts[0]
-            if chrom_set is not None and chrom not in chrom_set:
-                continue
-            try:
-                pos = int(parts[1])
-                dep = float(parts[2])
-            except ValueError:
-                continue
-            # pos is 1-based
-            pos0 = pos - 1
-            if chrom != cur_chrom:
-                if cur_chrom is not None and win_n:
-                    flush(cur_chrom, win_start, win_start + window, win_sum, win_n)
-                cur_chrom = chrom
-                win_start = (pos0 // window) * window
-                win_sum = 0.0
-                win_n = 0
-            this_win = (pos0 // window) * window
-            if this_win != win_start:
-                flush(cur_chrom, win_start, win_start + window, win_sum, win_n)
-                win_start = this_win
-                win_sum = 0.0
-                win_n = 0
-            win_sum += dep
-            win_n += 1
-
-    if cur_chrom is not None and win_n:
-        flush(cur_chrom, win_start, win_start + window, win_sum, win_n)
+    try:
+        with Path(depth_path).open(encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                chrom = parts[0]
+                if chrom_set is not None and chrom not in chrom_set:
+                    continue
+                try:
+                    pos = int(parts[1])
+                    dep = float(parts[2])
+                except ValueError:
+                    continue
+                # pos is 1-based
+                pos0 = pos - 1
+                if chrom != cur_chrom:
+                    flush()
+                    cur_chrom = chrom
+                    win_start = (pos0 // window) * window
+                    win_sum = 0.0
+                    win_n = 0
+                    chrom_len = 0
+                this_win = (pos0 // window) * window
+                if this_win != win_start:
+                    flush()
+                    win_start = this_win
+                    win_sum = 0.0
+                    win_n = 0
+                win_sum += dep
+                win_n += 1
+                if pos > chrom_len:
+                    chrom_len = pos
+        flush()
+    finally:
+        out_fh.close()
     return n_windows

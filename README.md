@@ -41,12 +41,22 @@ asmlens -q asm.fa -ref ref.fa \
   --craq /path/to/runAQI_out --qv-bed low_qv.bed \
   -o out
 
-# 共线性 + SyRI 结构变异（推荐有 -ref 时）
+# 共线性 + SyRI 结构变异（有 -ref 且装了 syri 时现在默认就会跑）
+asmlens -q asm.fa -ref ref.fa -hifi hifi.fq.gz -t 32 -o out
+
+# 先看会跑哪些检测、缺什么工具（不执行分析）
+asmlens --qc-plan -q asm.fa -ref ref.fa -hifi hifi.fq.gz
+
+# 关掉耗时项 / 打开可选的重序列注释
 asmlens -q asm.fa -ref ref.fa -hifi hifi.fq.gz -t 32 \
-  --align-mode nucmer --run-syri --run-genomesyn -o out
+  --skip craq,syri --repeat -o out
 ```
 
-有 `-ref` 时默认会导出共线性 BED 轨；`--run-syri` / `--run-genomesyn` 需环境中有对应软件（如 `syri-env` / `genomesyn-env`）。
+有 `-ref` 时默认会导出共线性 BED 轨。**默认检测计划**：`coverage`（minimap2+samtools）、
+`contiguity`（QUAST）、`completeness`（BUSCO）、`accuracy`（Merqury）、`error`（CRAQ）、
+`synteny`（nucmer+SyRI）、`centromere`（quarTeT 端粒+着丝粒）；`repeat`（EDTA）默认关闭。
+缺哪个软件就自动跳过该步并写进 `qc.json`，不会中断流水线。
+详见 [`docs/质量指标与软件对照.md`](docs/质量指标与软件对照.md)。
 
 | Flag | Meaning |
 |---|---|
@@ -55,11 +65,14 @@ asmlens -q asm.fa -ref ref.fa -hifi hifi.fq.gz -t 32 \
 | `-hifi` / `-clr` / `-ont` / `-Illumina` | 测序数据（与 `--bam` 至少提供一种） |
 | `--bam` / `--query-bam` | 已有比对到组装的 BAM（可多个） |
 | `--ref-bam` | 已有比对到参考的 BAM（可多个） |
-| `--craq` / `--craq-dir` | 已有 CRAQ 结果目录 |
+| `--craq` / `--craq-dir` | 已有 CRAQ 结果目录（给了就不再跑 CRAQ） |
 | `--qv` / `--qv-bed` / `--qv-tsv` | 已有 QV 结果 |
+| `--qc` / `--skip` / `--qc-plan` | 检测组开关 / 跳过单步 / 只打印计划 |
+| `--repeat` | 打开 EDTA 重复序列注释（慢，默认关） |
+| `--busco-lineage` / `--merqury-k` / `--clade` | BUSCO 谱系 / Merqury k / 端粒类型 |
 | `-t` | 线程数 |
 | `-o` | 输出目录 |
-| `--align-mode` | `minimap2` / `nucmer` |
+| `--align-mode` | `minimap2` / `nucmer`（默认有 `-ref` 且 SyRI 可用时用 nucmer） |
 
 详细数据清单见 [`docs/所需数据清单.md`](docs/所需数据清单.md)。
 ### Outputs
@@ -82,7 +95,37 @@ asmlens desktop -p project/
 asmlens serve -p project/ --port 8765
 ```
 
-Desktop (Chinese UI): open zip/project → multi-track browser → filter by problem type / attribution status → export current view as **SVG**. Plugins: drop JS under `web/plugins/` and list in `MANIFEST.json`.
+### 论文用统计报告
+
+```bash
+asmlens report -p asmlens_out/project --lang both -o asmlens_out/report
+```
+
+产出 `report.md` / `report.html` / `report.docx`（需 `python-docx`）/ `tables/table1..8_*.csv`
+/ `methods_zh.txt` / `methods_en.txt`。数字全部来自 `project/` 与 `qc.json`，缺失项会明确标注“未运行”。
+
+### 智能体接口（对话式自动化）
+
+```bash
+asmlens agent describe            # 能力清单（JSON）
+asmlens agent scan --root /data   # 找 FASTA/reads/BAM/CRAQ/QV
+asmlens agent ssh-check           # 本机 SSH 配置检查（永不读取私钥）
+asmlens agent plan  --spec job.json
+asmlens agent run   --spec job.json --background
+asmlens agent status --out /data/asmlens_out
+asmlens agent bundle --out /data/asmlens_out
+```
+
+每个命令只输出一个 JSON 对象；智能体按 [`AGENTS.md`](AGENTS.md) 的流程操作，
+字段级契约见 [`docs/agent-protocol.md`](docs/agent-protocol.md)。
+认证只走用户本机 OpenSSH，协议层不接触密码/私钥。
+
+自检（仅标准库，不依赖外部软件）：`python -m unittest discover -s tests -v`。
+
+Desktop (Chinese UI): open zip/project → multi-track browser → filter by problem type / attribution status → export current view as **SVG**.  
+**项目管理**：交付包按内容哈希缓存在本地工作区（Windows：`%LOCALAPPDATA%\AsmLens`）；同一 zip 再次打开直接复用，无需重新解压。菜单 **文件 → 项目管理…** 可打开/删除已缓存工程；**文件 → 清理缓存…** 可清理临时目录或未打开工程。  
+**质量概览**：侧栏顶部显示 `qc.json` 的连续性/完整性/准确性/结构/组装错误/着丝粒/端粒/重复序列。
+Plugins: drop JS under `web/plugins/` and list in `MANIFEST.json`.
 
 ### Windows `.exe`（双击打开）
 
