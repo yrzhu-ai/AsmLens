@@ -202,6 +202,7 @@
           <canvas id="overviewRef" height="40"></canvas>
         </div>
       </div>
+      <div class="ov-resizer" id="ovResizer" title="拖动调整概览高度；双击恢复默认"></div>
       <div id="selectionBar" class="selection-bar" hidden>
         <strong>选中</strong>
         <span id="selectionText">—</span>
@@ -329,5 +330,49 @@
 
   <script src="/static/app.js"></script>
   <script src="/static/plugins/loader.js"></script>
+  <script>
+  (function () {
+    var ov = document.getElementById("chromOverview");
+    var bar = document.getElementById("ovResizer");
+    if (!ov || !bar) return;
+    var KEY = "asmlens.ovHeight";
+    function apply(h) {
+      ov.style.height = h + "px";
+      ov.style.maxHeight = h + "px";
+      ov.style.flex = "0 0 auto";
+      ov.style.overflow = "hidden";
+    }
+    var saved = parseInt(localStorage.getItem(KEY), 10);
+    if (Number.isFinite(saved) && saved >= 90) apply(saved);
+    bar.addEventListener("pointerdown", function (ev) {
+      ev.preventDefault();
+      var startY = ev.clientY;
+      var startH = ov.getBoundingClientRect().height;
+      document.body.classList.add("ov-resizing");
+      function move(e) {
+        var h = Math.max(90, Math.min(window.innerHeight * 0.7, startH + (e.clientY - startY)));
+        apply(Math.round(h));
+      }
+      function up() {
+        window.removeEventListener("pointermove", move, true);
+        window.removeEventListener("pointerup", up, true);
+        document.body.classList.remove("ov-resizing");
+        try {
+          localStorage.setItem(KEY, String(Math.round(ov.getBoundingClientRect().height)));
+        } catch (e) {}
+        window.dispatchEvent(new Event("resize"));
+      }
+      window.addEventListener("pointermove", move, true);
+      window.addEventListener("pointerup", up, true);
+    });
+    bar.addEventListener("dblclick", function () {
+      ov.style.height = "";
+      ov.style.maxHeight = "";
+      ov.style.flex = "";
+      try { localStorage.removeItem(KEY); } catch (e) {}
+      window.dispatchEvent(new Event("resize"));
+    });
+  })();
+  </script>
 </body>
 </html>

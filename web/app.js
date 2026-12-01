@@ -279,6 +279,8 @@
     covTypes: ["hifi"],
     covLog: false,
     laneRows: 8,
+    /** Reads density mode: paint all alignments as translucent overlay instead of strips */
+    readDensity: false,
     /** height share of the assembly pane in the two-pane coverage view */
     paneShare: 0.55,
     realMap: false,
@@ -847,6 +849,7 @@
       const share = Number(cov.share);
       if (Number.isFinite(share) && share >= 0.2 && share <= 0.8) state.paneShare = share;
       if (typeof cov.realMap === "boolean") state.realMap = cov.realMap;
+      if (typeof cov.readDensity === "boolean") state.readDensity = cov.readDensity;
     } catch (_) { /* ignore */ }
     syncLowcovFilterUI();
   }
@@ -3016,6 +3019,7 @@
     const wins = [[50000, "50 kb"], [100000, "100 kb"], [500000, "500 kb"], [1000000, "1 Mb"]];
     bar.innerHTML = `<span class="cov-lab">覆盖</span>${chips}`
       + `<label class="cov-snp"><input type="checkbox" id="covLog"${state.covLog ? " checked" : ""}> 峰图对数</label>`
+      + `<label class="cov-snp" title="密度模式：reads 全部叠加为半透明层，重叠越多颜色越深；关闭时为分层条带"><input type="checkbox" id="readDensity"${state.readDensity ? " checked" : ""}> 密度</label>`
       + `<label class="cov-snp" title="每层显示的行数；行数越多画布越高（最多 200）">条带 `
       + `<input id="laneRows" type="range" min="2" max="200" step="1" value="${state.laneRows || 8}"> `
       + `<input id="laneRowsNum" type="number" min="2" max="200" step="1" value="${state.laneRows || 8}" class="lane-num"> 行</label>`
@@ -3054,6 +3058,14 @@
       });
     }
     const laneRowsEl = bar.querySelector("#laneRows");
+    const densEl = bar.querySelector("#readDensity");
+    if (densEl) {
+      densEl.addEventListener("change", () => {
+        state.readDensity = densEl.checked;
+        saveCovPrefs();
+        renderAll();
+      });
+    }
     const laneNumEl = bar.querySelector("#laneRowsNum");
     const setRows = (value) => {
       const n = Math.max(2, Math.min(200, parseInt(value, 10) || 8));
@@ -3101,6 +3113,7 @@
         log: state.snpLog,
         covLog: state.covLog,
         laneRows: state.laneRows,
+        readDensity: state.readDensity,
         share: state.paneShare,
         realMap: state.realMap,
       }));
@@ -3692,6 +3705,20 @@
       if (feats.length || (readsByType && readsByType[L.type])) {
         const layerReads = readsByType && readsByType[L.type];
         if (Array.isArray(layerReads) && layerReads.length) {
+          if (state.readDensity) {
+            // density mode: every alignment painted full-height, alpha accumulates on overlap
+            ctx.save();
+            ctx.fillStyle = color;
+            ctx.globalAlpha = 0.07;
+            layerReads.forEach((r) => {
+              const x1 = ((r.s - start) / span) * w;
+              const x2 = ((r.e - start) / span) * w;
+              if (x2 < 0 || x1 > w) return;
+              ctx.fillRect(x1, top + 2, Math.max(1, x2 - x1), Math.max(2, groupH - 6));
+            });
+            ctx.globalAlpha = 1;
+            ctx.restore();
+          } else {
           // real alignments: greedy row packing, one bar per read
           const maxRows = Math.max(1, Math.min(requestedRows, Math.floor((groupH - 12) / 2)));
           const rowH = Math.max(1.4, (groupH - 12) / maxRows);
@@ -3731,6 +3758,7 @@
             ctx.fillStyle = "#7a8794";
             ctx.font = "9px sans-serif";
             ctx.fillText(`+${overflow}`, Math.max(4, w - 42), top + 10);
+          }
           }
         } else {
           const levels = feats.map((f) => Math.min(rows, Math.max(0, Math.round(norm(f.value || 0) * rows))));
